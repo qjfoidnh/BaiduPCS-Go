@@ -14,6 +14,32 @@ import (
 // RunShareTransfer 执行分享链接转存到网盘
 func RunShareTransfer(params []string, opt *baidupcs.TransferOption) {
 	var link = params[0]
+	// 支持百度网盘企业版分享链接 (/apaas/share?surl=... 或 /apaas/share/verify?surl=...)
+	if apaasRe := regexp.MustCompile(`https?://pan\.baidu\.com/apaas/share(?:/verify)?\?[^\s]*surl=([0-9A-Za-z_-]+)`); apaasRe.MatchString(link) {
+		m := apaasRe.FindStringSubmatch(link)
+		surl := m[1]
+		extraCode := ""
+		if len(params) >= 2 {
+			extraCode = params[1]
+		} else if pwdRe := regexp.MustCompile(`(?:pwd=|提取码[：:\s]*)([0-9A-Za-z]{4})`); pwdRe.MatchString(link) {
+			extraCode = pwdRe.FindStringSubmatch(link)[1]
+		}
+		pcs := GetBaiduPCS()
+		resp := pcs.ApaasTransfer(surl, extraCode, GetActiveUser().Workdir, opt)
+		if resp["ErrNo"] != "0" {
+			fmt.Printf("%s失败: %s\n", baidupcs.OperationShareFileSavetoLocal, resp["ErrMsg"])
+			return
+		}
+		fmt.Printf("%s成功, 保存了%s到当前目录\n", baidupcs.OperationShareFileSavetoLocal, resp["filename"])
+		if opt.Download {
+			fmt.Println("10s后开始下载")
+			time.Sleep(10 * time.Second)
+			paths := strings.Split(resp["filenames"], ",")
+			RunDownload(paths, nil)
+		}
+		return
+	}
+
 	// 支持整段分享文本(如 "通过网盘分享的文件: 链接: https://... 提取码: xxxx ..."),
 	// 先从中提取出规范的分享链接, 再交给 net/url 解析
 	if shareLinkRe := regexp.MustCompile(`(https?://pan\.baidu\.com/s/[0-9A-Za-z_-]+)(?:\?pwd=([0-9A-Za-z]{4}))?`); shareLinkRe.MatchString(link) {

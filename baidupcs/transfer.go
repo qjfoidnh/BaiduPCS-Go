@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type (
@@ -232,6 +233,249 @@ func (pcs *BaiduPCS) GenerateRequestQuery(mode string, params map[string]string)
 	if len(gjson.Get(string(body), `info.#.fsid`).Array()) > 1 {
 		res["filename"] += "等多个文件/文件夹"
 	}
+	return
+}
+
+// ApaasTransfer 转存百度网盘企业版 (/apaas/share) 分享链接到指定网盘目录
+func (pcs *BaiduPCS) ApaasTransfer(surl, pwd, destPath string, opt *TransferOption) (res map[string]string) {
+	res = make(map[string]string)
+	res["ErrNo"] = "0"
+
+	sharePageURL := fmt.Sprintf("%s://%s/apaas/share?surl=%s", GetHTTPScheme(true), PanBaiduCom, url.QueryEscape(surl))
+	baseHeaders := map[string]string{
+		"User-Agent":       requester.UserAgent,
+		"Referer":          sharePageURL,
+		"X-Requested-With": "XMLHttpRequest",
+	}
+
+	// 1. 校验提取码，服务端会通过 Set-Cookie 下发 PAN_APAAS_SHARE_SPWD
+	if pwd != "" {
+		verifyURL := (&url.URL{
+			Scheme:   GetHTTPScheme(true),
+			Host:     PanBaiduCom,
+			Path:     "/apaas/api/share/getspwd",
+			RawQuery: url.Values{"short_url": {surl}, "product": {""}}.Encode(),
+		}).String()
+		verifyHeaders := map[string]string{
+			"User-Agent":       requester.UserAgent,
+			"Referer":          sharePageURL,
+			"Content-Type":     "application/x-www-form-urlencoded",
+			"X-Requested-With": "XMLHttpRequest",
+		}
+		rc, panErr := pcs.sendReqReturnReadCloser(reqTypePan, OperationShareFileSavetoLocal, http.MethodPost, verifyURL, map[string]string{"pwd": pwd}, verifyHeaders)
+		if panErr != nil {
+			res["ErrNo"] = "1"
+			res["ErrMsg"] = "校验提取码请求失败"
+			return
+		}
+		body, _ := ioutil.ReadAll(rc)
+		rc.Close()
+		if gjson.GetBytes(body, "errno").Int() != 0 || gjson.GetBytes(body, "data.errno").Int() != 0 {
+			msg := gjson.GetBytes(body, "data.show_msg").String()
+			if msg == "" {
+				msg = gjson.GetBytes(body, "show_msg").String()
+			}
+			if msg == "" {
+				msg = "提取码错误或分享链接无效"
+			}
+			res["ErrNo"] = "2"
+			res["ErrMsg"] = msg
+			return
+		}
+	}
+
+	// 2. 访问分享页，解析 window.yunData
+	pageRC, panErr := pcs.sendReqReturnReadCloser(reqTypePan, OperationShareFileSavetoLocal, http.MethodGet, sharePageURL, nil, map[string]string{
+		"User-Agent": requester.UserAgent,
+		"Referer":    sharePageURL,
+	})
+	if panErr != nil {
+		res["ErrNo"] = "1"
+		res["ErrMsg"] = "访问企业分享页失败"
+		return
+	}
+	pageBody, _ := ioutil.ReadAll(pageRC)
+	pageRC.Close()
+
+	re := regexp.MustCompile(`window\.yunData\s*=\s*(\{.*?\});`)
+	sub := re.FindSubmatch(pageBody)
+	if len(sub) < 2 {
+		res["ErrNo"] = "2"
+		res["ErrMsg"] = "未解析到分享数据，链接可能已失效"
+		return
+	}
+	yd := sub[1]
+	if gjson.GetBytes(yd, "user.loginstate").Int() != 1 {
+		res["ErrNo"] = "2"
+		res["ErrMsg"] = "请确认登录参数中已经包含了完整网盘 Cookie"
+		return
+	}
+
+	bdstoken := gjson.GetBytes(yd, "user.bdstoken").String()
+	spwd := gjson.GetBytes(yd, "spwd").String()
+	shortURL := gjson.GetBytes(yd, "shareInfo.link_info.short_url").String()
+	if shortURL == "" {
+		shortURL = surl
+	}
+
+	// 3. 收集根目录所有分享项，超过 100 项时翻页拉全
+	totalCount := int(gjson.GetBytes(yd, "shareList.count").Int())
+	fsids := make([]string, 0)
+	names := make([]string, 0)
+	for _, item := range gjson.GetBytes(yd, "shareList.list").Array() {
+		fsids = append(fsids, item.Get("fsid").String())
+		names = append(names, item.Get("server_filename").String())
+	}
+
+	commonQuery := func(extra map[string]string) string {
+		uv := url.Values{
+			"clienttype": {"0"},
+			"app_id":     {PanAppID},
+			"web":        {"1"},
+			"channel":    {"chunlei"},
+			"bdstoken":   {bdstoken},
+		}
+		for k, v := range extra {
+			uv.Set(k, v)
+		}
+		return uv.Encode()
+	}
+
+	for page := 2; len(fsids) < totalCount; page++ {
+		listURL := (&url.URL{
+			Scheme:   GetHTTPScheme(true),
+			Host:     PanBaiduCom,
+			Path:     "/apaas/1.0/share/list",
+			RawQuery: commonQuery(map[string]string{"short_url": shortURL, "product": ""}),
+		}).String()
+		listPost := map[string]string{
+			"spwd":       spwd,
+			"dir":        "/",
+			"page_size":  "100",
+			"page":       strconv.Itoa(page),
+			"order_by":   "name",
+			"desc_order": "1",
+		}
+		baseHeaders["Content-Type"] = "application/x-www-form-urlencoded"
+		lrc, lErr := pcs.sendReqReturnReadCloser(reqTypePan, OperationShareFileSavetoLocal, http.MethodPost, listURL, listPost, baseHeaders)
+		if lErr != nil {
+			break
+		}
+		lBody, _ := ioutil.ReadAll(lrc)
+		lrc.Close()
+		batch := gjson.GetBytes(lBody, "data.list").Array()
+		if len(batch) == 0 {
+			break
+		}
+		for _, item := range batch {
+			fsids = append(fsids, item.Get("fsid").String())
+			names = append(names, item.Get("server_filename").String())
+		}
+	}
+
+	if opt != nil && opt.FsID != "" {
+		fsids = []string{opt.FsID}
+		names = []string{"user_specified_file"}
+	}
+	if len(fsids) == 0 {
+		res["ErrNo"] = "3"
+		res["ErrMsg"] = "分享链接中没有可转存的文件"
+		return
+	}
+
+	if destPath != "/" {
+		destPath = strings.TrimRight(destPath, "/")
+	}
+	displayName := names[0]
+	if len(names) > 1 && opt != nil && opt.Collect {
+		displayName += "等文件"
+		destPath = path.Join(destPath, displayName)
+		pcs.Mkdir(destPath)
+	}
+
+	quoted := make([]string, len(fsids))
+	for i, id := range fsids {
+		quoted[i] = `"` + id + `"`
+	}
+	fsidJSON := "[" + strings.Join(quoted, ",") + "]"
+
+	// 4. 提交异步转存任务
+	transferURL := (&url.URL{
+		Scheme:   GetHTTPScheme(true),
+		Host:     PanBaiduCom,
+		Path:     "/apaas/1.0/share/transfer",
+		RawQuery: commonQuery(nil),
+	}).String()
+	transferPost := map[string]string{
+		"fsid_list": fsidJSON,
+		"to_path":   destPath,
+		"spwd":      spwd,
+		"short_url": shortURL,
+		"async":     "1",
+		"ondup":     "newcopy",
+		"product":   "",
+	}
+	baseHeaders["Content-Type"] = "application/x-www-form-urlencoded"
+	trc, tErr := pcs.sendReqReturnReadCloser(reqTypePan, OperationShareFileSavetoLocal, http.MethodPost, transferURL, transferPost, baseHeaders)
+	if tErr != nil {
+		res["ErrNo"] = "1"
+		res["ErrMsg"] = "提交企业转存请求失败"
+		return
+	}
+	tBody, _ := ioutil.ReadAll(trc)
+	trc.Close()
+
+	if gjson.GetBytes(tBody, "errno").Int() != 0 || gjson.GetBytes(tBody, "data.errno").Int() != 0 {
+		msg := gjson.GetBytes(tBody, "data.show_msg").String()
+		if msg == "" {
+			msg = gjson.GetBytes(tBody, "show_msg").String()
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("转存失败, errno=%d", gjson.GetBytes(tBody, "errno").Int())
+		}
+		res["ErrNo"] = "3"
+		res["ErrMsg"] = msg
+		return
+	}
+
+	taskID := gjson.GetBytes(tBody, "data.task_id").String()
+	if taskID != "" {
+		queryURL := (&url.URL{
+			Scheme:   GetHTTPScheme(true),
+			Host:     PanBaiduCom,
+			Path:     "/apaas/1.0/share/taskquery",
+			RawQuery: commonQuery(nil),
+		}).String()
+		queryPost := map[string]string{
+			"task_id":   taskID,
+			"short_url": shortURL,
+			"spwd":      spwd,
+		}
+		for i := 0; i < 30; i++ {
+			time.Sleep(1500 * time.Millisecond)
+			qrc, qErr := pcs.sendReqReturnReadCloser(reqTypePan, OperationShareFileSavetoLocal, http.MethodPost, queryURL, queryPost, baseHeaders)
+			if qErr != nil {
+				continue
+			}
+			qBody, _ := ioutil.ReadAll(qrc)
+			qrc.Close()
+			status := gjson.GetBytes(qBody, "data.status").String()
+			if status == "success" {
+				break
+			}
+			if status == "failed" {
+				res["ErrNo"] = "3"
+				res["ErrMsg"] = fmt.Sprintf("转存任务失败: %s", string(qBody))
+				return
+			}
+		}
+	}
+
+	res["filename"] = displayName
+	if len(names) > 1 && (opt == nil || !opt.Collect) {
+		res["filename"] += "等多个文件/文件夹"
+	}
+	res["filenames"] = strings.Join(names, ",")
 	return
 }
 
